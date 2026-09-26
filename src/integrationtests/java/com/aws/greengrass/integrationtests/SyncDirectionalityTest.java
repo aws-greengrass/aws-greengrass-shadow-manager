@@ -29,6 +29,8 @@ import org.mockito.Mock;
 import org.slf4j.event.Level;
 import software.amazon.awssdk.aws.greengrass.model.ResourceNotFoundError;
 import software.amazon.awssdk.core.SdkBytes;
+import software.amazon.awssdk.services.iotdataplane.model.DeleteThingShadowRequest;
+import software.amazon.awssdk.services.iotdataplane.model.DeleteThingShadowResponse;
 import software.amazon.awssdk.services.iotdataplane.model.GetThingShadowRequest;
 import software.amazon.awssdk.services.iotdataplane.model.ResourceNotFoundException;
 import software.amazon.awssdk.services.iotdataplane.model.UpdateThingShadowRequest;
@@ -47,8 +49,11 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -257,4 +262,42 @@ class SyncDirectionalityTest extends NucleusLaunchUtils {
         verify(iotDataPlaneClientFactory.getIotDataPlaneClient(), never()).updateThingShadow(
                 any(UpdateThingShadowRequest.class));
     }
+
+    @Test
+    void GIVEN_device_to_cloud_WHEN_shadow_written_and_deleted_while_offline_THEN_cloud_shadow_deleted_on_reconnect(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, InterruptedException.class);
+        when(iotDataPlaneClientFactory.getIotDataPlaneClient().deleteThingShadow(any(DeleteThingShadowRequest.class)))
+                .thenReturn(mock(DeleteThingShadowResponse.class));
+        // MQTT is down when the device starts, so nothing syncs and every sync request is dropped
+        startNucleusWithConfig(NucleusLaunchUtilsConfig.builder()
+                .configFile("sync_directionality_fromdeviceonly.yaml")
+                .mockCloud(true)
+                .mqttConnected(false)
+                .resetRetryConfig(false)
+                .build());
+
+        // the device writes and then deletes the shadow while offline; the cloud already holds that shadow
+        software.amazon.awssdk.aws.greengrass.model.UpdateThingShadowRequest update =
+                new software.amazon.awssdk.aws.greengrass.model.UpdateThingShadowRequest();
+        update.setThingName(MOCK_THING_NAME_1);
+        update.setShadowName(CLASSIC_SHADOW);
+        update.setPayload(localShadowContentV1.getBytes(UTF_8));
+        shadowManager.getUpdateThingShadowRequestHandler().handleRequest(update, "DoAll");
+        software.amazon.awssdk.aws.greengrass.model.DeleteThingShadowRequest delete =
+                new software.amazon.awssdk.aws.greengrass.model.DeleteThingShadowRequest();
+        delete.setThingName(MOCK_THING_NAME_1);
+        delete.setShadowName(CLASSIC_SHADOW);
+        shadowManager.getDeleteThingShadowRequestHandler().handleRequest(delete, "DoAll");
+        assertThat("shadow deleted locally", localShadow.get().isPresent(), is(false));
+
+        // reconnect: the full sync runs and must carry the local delete to the cloud
+        when(mqttClient.connected()).thenReturn(true);
+        shadowManager.startSyncingShadows(ShadowManager.StartSyncInfo.builder()
+                .startSyncStrategy(true).updateCloudSubscriptions(true).build());
+
+        verify(iotDataPlaneClientFactory.getIotDataPlaneClient(), timeout(10_000)).deleteThingShadow(
+                argThat((DeleteThingShadowRequest request) -> MOCK_THING_NAME_1.equals(request.thingName())));
+    }
 }
+
