@@ -110,7 +110,7 @@ public class LocalUpdateSyncRequest extends BaseSyncRequest {
                 .getShadowSyncInformation(getThingName(), getShadowName())
                 .orElseThrow(() -> new UnknownShadowException("Shadow not found in sync table"));
 
-        if (!isUpdateNecessary(context, shadowDocument, currentSyncInformation)) {
+        if (!isUpdateNecessary(context, shadowDocument, currentSyncInformation, true)) {
             logger.atDebug()
                     .kv(LOG_THING_NAME_KEY, getThingName())
                     .kv(LOG_SHADOW_NAME_KEY, getShadowName())
@@ -200,11 +200,11 @@ public class LocalUpdateSyncRequest extends BaseSyncRequest {
                 .getShadowSyncInformation(getThingName(), getShadowName())
                 .orElseThrow(() -> new UnknownShadowException("Shadow not found in sync table"));
 
-        return isUpdateNecessary(context, shadowDocument, currentSyncInformation);
+        return isUpdateNecessary(context, shadowDocument, currentSyncInformation, false);
     }
 
     private boolean isUpdateNecessary(SyncContext context, ShadowDocument shadowDocument,
-                                      SyncInformation currentSyncInformation) {
+                                      SyncInformation currentSyncInformation, boolean updateSyncInfo) {
         Optional<ShadowDocument> currentLocal = context.getDao().getShadowThing(getThingName(), getShadowName());
         if (currentLocal.isPresent() && !isUpdateNecessary(currentLocal.get().toJson(false),
                 shadowDocument.toJson(false))) {
@@ -212,7 +212,9 @@ public class LocalUpdateSyncRequest extends BaseSyncRequest {
                     .kv(LOG_THING_NAME_KEY, getThingName())
                     .kv(LOG_SHADOW_NAME_KEY, getShadowName())
                     .log("Local shadow already contains update payload. No sync is necessary");
-            updateSyncInformationVersion(context, shadowDocument, currentSyncInformation);
+            if (updateSyncInfo) {
+                updateSyncInformationVersion(context, shadowDocument, currentSyncInformation);
+            }
             return false;
         }
 
