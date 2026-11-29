@@ -75,6 +75,10 @@ public class MergedFullShadowSyncRequest extends FullShadowSyncRequest {
                     .kv(LOG_THING_NAME_KEY, getThingName())
                     .kv(LOG_SHADOW_NAME_KEY, getShadowName())
                     .log("Ignoring unnecessary sync request");
+            // Let each request record that it is already in sync (advances the sync versions as before).
+            for (SyncRequest request : mergedRequests) {
+                request.execute(context);
+            }
             return;
         }
 

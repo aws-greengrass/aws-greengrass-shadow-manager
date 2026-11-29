@@ -192,7 +192,7 @@ class CloudUpdateSyncRequestTest {
     }
 
     @Test
-    void GIVEN_no_change_to_shadow_content_but_version_change_WHEN_isUpdateNecessary_THEN_returns_false_and_updates_sync_info() throws IOException, SkipSyncRequestException, UnknownShadowException {
+    void GIVEN_no_change_to_shadow_content_but_version_change_WHEN_execute_THEN_updates_sync_info() throws IOException, RetryableException, SkipSyncRequestException, UnknownShadowException, InterruptedException, IoTDataPlaneClientCreationException {
         when(mockDao.updateSyncInformation(syncInformationCaptor.capture())).thenReturn(true);
         ShadowDocument shadowDocument = new ShadowDocument(BASE_DOCUMENT);
 
@@ -210,8 +210,9 @@ class CloudUpdateSyncRequestTest {
         CloudUpdateSyncRequest request = new CloudUpdateSyncRequest(THING_NAME, SHADOW_NAME, baseDocumentJson,
                 shadowDocument);
 
-        assertFalse(request.isUpdateNecessary(mockContext));
+        request.execute(mockContext);
         verify(mockDao, atMostOnce()).updateSyncInformation(any());
+        verify(mockIotDataPlaneClientWrapper, never()).updateThingShadow(anyString(), anyString(), any());
 
         assertThat(syncInformationCaptor.getValue(), is(notNullValue()));
         assertThat(syncInformationCaptor.getValue().getLastSyncedDocument(), is(equalTo(BASE_DOCUMENT)));
@@ -222,6 +223,28 @@ class CloudUpdateSyncRequestTest {
         assertThat(syncInformationCaptor.getValue().getShadowName(), is(SHADOW_NAME));
         assertThat(syncInformationCaptor.getValue().getThingName(), is(THING_NAME));
         assertThat(syncInformationCaptor.getValue().isCloudDeleted(), is(false));
+    }
+
+    @Test
+    void GIVEN_no_change_to_shadow_content_but_version_change_WHEN_isUpdateNecessary_THEN_returns_false_and_does_not_update_sync_info() throws IOException, SkipSyncRequestException, UnknownShadowException {
+        ShadowDocument shadowDocument = new ShadowDocument(BASE_DOCUMENT);
+
+        long epochSeconds = Instant.now().getEpochSecond();
+        when(mockDao.getShadowSyncInformation(anyString(), anyString())).thenReturn(Optional.of(SyncInformation.builder()
+                .cloudUpdateTime(epochSeconds)
+                .thingName(THING_NAME)
+                .shadowName(SHADOW_NAME)
+                .cloudDeleted(false)
+                .lastSyncedDocument(BASE_DOCUMENT)
+                .cloudVersion(0L)
+                .localVersion(0L)
+                .lastSyncTime(epochSeconds)
+                .build()));
+        CloudUpdateSyncRequest request = new CloudUpdateSyncRequest(THING_NAME, SHADOW_NAME, baseDocumentJson,
+                shadowDocument);
+
+        assertFalse(request.isUpdateNecessary(mockContext));
+        verify(mockDao, never()).updateSyncInformation(any());
     }
 
     @Test

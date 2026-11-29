@@ -96,7 +96,7 @@ public class CloudUpdateSyncRequest extends BaseSyncRequest {
                 .getShadowSyncInformation(getThingName(), getShadowName())
                 .orElseThrow(() -> new UnknownShadowException("Shadow not found in sync table"));
 
-        if (!isUpdateNecessary(currentSyncInformation, context)) {
+        if (!isUpdateNecessary(currentSyncInformation, context, true)) {
             return;
         }
 
@@ -187,11 +187,13 @@ public class CloudUpdateSyncRequest extends BaseSyncRequest {
                 .getShadowSyncInformation(getThingName(), getShadowName())
                 .orElseThrow(() -> new UnknownShadowException("Shadow not found in sync table"));
 
-        return isUpdateNecessary(currentSyncInformation, context);
+        // Only a probe (used by MergedFullShadowSyncRequest): must not change the sync information, otherwise the
+        // local version is advanced past updates that other merged requests still have to send.
+        return isUpdateNecessary(currentSyncInformation, context, false);
     }
 
     private boolean isUpdateNecessary(SyncInformation currentSyncInformation,
-                                      SyncContext context)
+                                      SyncContext context, boolean updateSyncInfo)
             throws SkipSyncRequestException {
         if (Objects.isNull(localShadowDocument)) {
             logger.atDebug()
@@ -210,7 +212,9 @@ public class CloudUpdateSyncRequest extends BaseSyncRequest {
                     .kv(LOG_LOCAL_VERSION_KEY, currentSyncInformation.getLocalVersion())
                     .kv(LOG_CLOUD_VERSION_KEY, currentSyncInformation.getCloudVersion())
                     .log("Cloud shadow already contains update payload. No sync is necessary");
-            updateSyncInformationVersion(Optional.of(localShadowDocument), currentSyncInformation, context);
+            if (updateSyncInfo) {
+                updateSyncInformationVersion(Optional.of(localShadowDocument), currentSyncInformation, context);
+            }
             return false;
         }
 
