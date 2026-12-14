@@ -33,7 +33,9 @@ Feature: Shadow-6
       {"MERGE":{"logging": {"level": "DEBUG"}}}
       """
     And I deploy the Greengrass deployment configuration
-    Then the Greengrass deployment is COMPLETED on the device after 2 minutes
+    # First deployment on a new device: allow for the Nucleus caching an early 4xx from the IoT credentials
+    # endpoint (role alias not yet visible) for 2 minutes before it can download the component artifact.
+    Then the Greengrass deployment is COMPLETED on the device after 10 minutes
     When I update my Greengrass deployment configuration, setting the component aws.greengrass.ShadowManager configuration to:
       """
       {"MERGE":{"strategy":{"type":"realtime"}}}
