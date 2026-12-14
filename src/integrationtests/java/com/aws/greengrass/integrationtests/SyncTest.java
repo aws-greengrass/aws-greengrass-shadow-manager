@@ -1507,12 +1507,18 @@ class SyncTest extends NucleusLaunchUtils {
 
         // empty state update does not affect shadow state
         sendCloudUpdate(MOCK_THING_NAME_1, CLASSIC_SHADOW, "{\"version\":2,\"state\":{}}");
-        assertSyncInfo(2L, 1L);
+        assertThat("cloud version", () -> syncInfo.get().get().getCloudVersion(),
+                eventuallyEval(is(2L), CLOUD_UPDATE_SYNC_TIMEOUT));
+        assertThat("local version", syncInfo.get().get().getLocalVersion(), is(1L));
         assertLocalShadowEquals("{\"state\":{\"desired\":{\"SomeKey\":\"foo\"}}}");
 
-        // null state update clears the shadow
+        // null state update clears the shadow.
+        // Wait on the local version: applying the cloud update is what bumps it to 2. The cloud version is
+        // checked with >= because a follow-on CloudUpdateSyncRequest can move it past 3 within milliseconds.
         sendCloudUpdate(MOCK_THING_NAME_1, CLASSIC_SHADOW, "{\"version\":3,\"state\":null}");
-        assertSyncInfo(3L, 2L);
+        assertThat("local version", () -> syncInfo.get().get().getLocalVersion(),
+                eventuallyEval(is(2L), CLOUD_UPDATE_SYNC_TIMEOUT));
+        assertThat("cloud version", syncInfo.get().get().getCloudVersion(), greaterThanOrEqualTo(3L));
         assertLocalShadowEquals("{\"state\":{}}");
     }
 
@@ -1549,6 +1555,9 @@ class SyncTest extends NucleusLaunchUtils {
         assertThat("sync info exists", () -> syncInfo.get().isPresent(), eventuallyEval(is(true)));
         assertLocalShadowEquals(expectedLocalShadowState);
     }
+
+    // Covers a full periodic sync interval plus the time to apply the update locally.
+    private static final Duration CLOUD_UPDATE_SYNC_TIMEOUT = Duration.ofSeconds(30);
 
     private void mockCloudUpdateResponsesWithIncreasingVersions() throws IoTDataPlaneClientCreationException {
         when(iotDataPlaneClientFactory.getIotDataPlaneClient()
