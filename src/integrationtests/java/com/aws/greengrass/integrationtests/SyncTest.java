@@ -111,6 +111,8 @@ class SyncTest extends NucleusLaunchUtils {
     public static final String MOCK_THING_NAME_2 = "Thing2";
     public static final String CLASSIC_SHADOW = "";
     public static final String RANDOM_SHADOW = "badShadowName";
+    // Covers a full periodic sync interval plus the time to apply the update locally.
+    private static final Duration CLOUD_UPDATE_SYNC_TIMEOUT = Duration.ofSeconds(30);
 
     private static final String cloudShadowContentV10 = "{ \"state\": { \"desired\": { \"SomeKey\": \"foo\" }, "
             + "\"reported\": { \"SomeKey\": \"bar\", \"OtherKey\": 1}, \"delta\": { \"SomeKey\": \"foo\" } }, "
@@ -1555,9 +1557,6 @@ class SyncTest extends NucleusLaunchUtils {
         assertThat("sync info exists", () -> syncInfo.get().isPresent(), eventuallyEval(is(true)));
         assertLocalShadowEquals(expectedLocalShadowState);
     }
-
-    // Covers a full periodic sync interval plus the time to apply the update locally.
-    private static final Duration CLOUD_UPDATE_SYNC_TIMEOUT = Duration.ofSeconds(30);
 
     private void mockCloudUpdateResponsesWithIncreasingVersions() throws IoTDataPlaneClientCreationException {
         when(iotDataPlaneClientFactory.getIotDataPlaneClient()
