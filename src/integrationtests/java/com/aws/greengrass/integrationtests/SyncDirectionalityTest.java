@@ -212,8 +212,12 @@ class SyncDirectionalityTest extends NucleusLaunchUtils {
                 .resetRetryConfig(false)
                 .build());
 
-        shadowManager.startSyncingShadows(ShadowManager.StartSyncInfo.builder().build());
+        // isSyncing turns true before the startup sync has queued its full sync requests, so an empty queue alone
+        // doesn't mean the startup sync is done. Starting sync from this thread waits for the startup sync to
+        // finish and queues the full syncs synchronously, so the queue check below waits for them to drain and they
+        // can't race the local update.
         assertSyncingHasStarted(RealTimeSyncStrategy.class);
+        shadowManager.startSyncingShadows(ShadowManager.StartSyncInfo.builder().startSyncStrategy(true).build());
         assertEmptySyncQueue(RealTimeSyncStrategy.class);
 
         SyncHandler syncHandler = kernel.getContext().get(SyncHandler.class);
