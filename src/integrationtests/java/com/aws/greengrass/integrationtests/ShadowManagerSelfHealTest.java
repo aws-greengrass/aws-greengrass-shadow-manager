@@ -11,6 +11,7 @@ import com.aws.greengrass.shadowmanager.model.ShadowDocument;
 import com.aws.greengrass.shadowmanager.util.JsonUtil;
 import com.aws.greengrass.testcommons.testutilities.GGExtension;
 import org.apache.commons.io.FileUtils;
+import org.flywaydb.core.internal.exception.FlywaySqlException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -159,6 +160,8 @@ class ShadowManagerSelfHealTest {
         ignoreExceptionOfType(context, org.h2.jdbc.JdbcSQLNonTransientException.class);
         ignoreExceptionOfType(context, IOException.class);
         ignoreExceptionOfType(context, IllegalStateException.class);
+        // logged by recover() when the corruption already breaks the open, before the row reads
+        ignoreExceptionOfType(context, FlywaySqlException.class);
         ShadowManagerDAOImpl dao = new ShadowManagerDAOImpl(database);
         char[] pad = new char[4096];
         java.util.Arrays.fill(pad, 'a');
