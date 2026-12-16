@@ -16,6 +16,7 @@ import com.aws.greengrass.mqttclient.CallbackEventManager;
 import com.aws.greengrass.mqttclient.MqttClient;
 import com.aws.greengrass.shadowmanager.exception.InvalidConfigurationException;
 import com.aws.greengrass.shadowmanager.exception.InvalidRequestParametersException;
+import com.aws.greengrass.shadowmanager.exception.ShadowManagerDatabaseRecoveryException;
 import com.aws.greengrass.shadowmanager.ipc.InboundRateLimiter;
 import com.aws.greengrass.shadowmanager.ipc.PubSubClientWrapper;
 import com.aws.greengrass.shadowmanager.model.configuration.ShadowSyncConfiguration;
@@ -45,6 +46,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.mockito.InOrder;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Captor;
 import org.mockito.Mock;
@@ -53,6 +55,7 @@ import software.amazon.awssdk.aws.greengrass.GreengrassCoreIPCService;
 import software.amazon.awssdk.crt.mqtt.MqttClientConnectionEvents;
 
 import java.io.IOException;
+import java.util.concurrent.ExecutorService;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -62,6 +65,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
@@ -87,6 +91,7 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -95,6 +100,8 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atMostOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.lenient;
@@ -119,6 +126,8 @@ class ShadowManagerUnitTest extends GGServiceTestUtil {
 
     @Mock
     private ShadowManagerDatabase mockDatabase;
+    @Mock
+    private ExecutorService mockExecutorService;
     @Mock
     private ShadowManagerDAOImpl mockDao;
     @Mock
@@ -157,7 +166,7 @@ class ShadowManagerUnitTest extends GGServiceTestUtil {
         initializeMockedConfig();
         shadowManager = new ShadowManager(config, mockDatabase, mockDao, mockAuthorizationHandlerWrapper,
                 mockPubSubClientWrapper, mockInboundRateLimiter, mockDeviceConfiguration, mockSynchronizeHelper,
-                mockIotDataPlaneClientWrapper, mockSyncHandler, mockCloudDataClient, mockMqttClient, direction);
+                mockIotDataPlaneClientWrapper, mockSyncHandler, mockCloudDataClient, mockMqttClient, mockExecutorService, direction);
         lenient().when(config.lookupTopics(CONFIGURATION_CONFIG_KEY))
                 .thenReturn(Topics.of(context, CONFIGURATION_CONFIG_KEY, null));
         // These are added to not break the existing unit tests. Will be removed later.
@@ -795,5 +804,156 @@ class ShadowManagerUnitTest extends GGServiceTestUtil {
         assertThat(ret, equalTo(Strategy.DEFAULT_STRATEGY));
         verify(mockSyncHandler, never()).stop();
         verify(mockSyncHandler, never()).start(any(), anyInt());
+    }
+
+    // ---- Runtime self-heal: rebuild orchestration (owned by ShadowManager) ----
+
+    @Test
+    void GIVEN_running_WHEN_rebuildDatabase_THEN_quiesce_before_rebuild_then_resume() throws Exception {
+        ShadowManager s = spy(shadowManager);
+        lenient().doReturn(true).when(s).inState(eq(State.RUNNING));
+        s.setSyncConfiguration(ShadowSyncConfiguration.builder().syncConfigurations(new HashSet<>()).build());
+        runExecutorTaskSynchronously();
+
+        s.rebuildDatabase();
+
+        // sync is stopped (quiesce) before the destructive rebuild
+        InOrder order = inOrder(mockCloudDataClient, mockSyncHandler, mockDatabase);
+        order.verify(mockCloudDataClient).stopSubscribing();
+        order.verify(mockSyncHandler).stop();
+        order.verify(mockDatabase).recover();
+        // local pub/sub is left subscribed: re-subscribing would add a second listener
+        verify(mockPubSubClientWrapper, never()).unsubscribe(any());
+        verify(mockPubSubClientWrapper, never()).subscribe(any());
+    }
+
+    @Test
+    void GIVEN_not_running_WHEN_rebuildDatabase_THEN_rebuild_is_skipped() throws Exception {
+        ShadowManager s = spy(shadowManager);
+        doReturn(false).when(s).inState(eq(State.RUNNING));
+        // executor runs the task synchronously; recovery is never reached (not RUNNING), so don't stub it
+        doAnswer(inv -> {
+            ((Runnable) inv.getArgument(0)).run();
+            return null;
+        }).when(mockExecutorService).execute(any(Runnable.class));
+
+        s.rebuildDatabase();
+
+        // not RUNNING (startup/teardown) -> destructive rebuild must not happen
+        verify(mockDatabase, never()).recover();
+        verify(mockSyncHandler, never()).stop();
+    }
+
+    @Test
+    void GIVEN_rebuild_already_in_progress_WHEN_rebuildDatabase_again_THEN_only_one_rebuild() {
+        ShadowManager s = spy(shadowManager);
+        lenient().doReturn(true).when(s).inState(eq(State.RUNNING));
+        // Do NOT run the submitted task, so the single-flight latch stays claimed across both calls.
+        doNothing().when(mockExecutorService).execute(any(Runnable.class));
+
+        s.rebuildDatabase();
+        s.rebuildDatabase();
+
+        // second call must not submit another rebuild while the first is still in progress
+        verify(mockExecutorService, times(1)).execute(any(Runnable.class));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Direction.class)
+    void GIVEN_any_direction_WHEN_rebuildDatabase_THEN_sync_restarts(Direction syncDirection) throws Exception {
+        ShadowManager s = spy(shadowManager);
+        lenient().doReturn(true).when(s).inState(eq(State.RUNNING));
+        s.setSyncConfiguration(ShadowSyncConfiguration.builder().syncConfigurations(new HashSet<>()).build());
+        s.getSyncConfiguration().getSyncConfigurations().add(mock(ThingShadowSyncConfiguration.class));
+        lenient().when(mockMqttClient.connected()).thenReturn(true);
+        direction.setDirection(syncDirection);
+        runExecutorTaskSynchronously();
+
+        s.rebuildDatabase();
+
+        // Sync is restarted after recovery in every direction. Cloud shadows are protected in the sync layer
+        // (OverwriteCloudShadowRequest does not delete a cloud shadow that was never synced from this device).
+        verify(mockDatabase).recover();
+        verify(mockSyncHandler).start(any(), anyInt());
+    }
+
+    @Test
+    void GIVEN_recovery_fails_WHEN_rebuildDatabase_THEN_sync_is_not_restarted(ExtensionContext context)
+            throws Exception {
+        ignoreExceptionOfType(context, ShadowManagerDatabaseRecoveryException.class);
+        ShadowManager s = spy(shadowManager);
+        lenient().doReturn(true).when(s).inState(eq(State.RUNNING));
+        s.setSyncConfiguration(ShadowSyncConfiguration.builder().syncConfigurations(new HashSet<>()).build());
+        doAnswer(inv -> {
+            ((Runnable) inv.getArgument(0)).run();
+            return null;
+        }).when(mockExecutorService).execute(any(Runnable.class));
+        doThrow(new ShadowManagerDatabaseRecoveryException(new IOException("cannot recreate")))
+                .when(mockDao).recoverDatabase(any());
+
+        // the checked recovery failure is handled inside the task (escalated via requestReinstall)
+        assertDoesNotThrow(s::rebuildDatabase);
+
+        verify(mockSyncHandler, never()).start(any(), anyInt());
+    }
+
+
+    @Test
+    void GIVEN_executor_rejects_task_WHEN_rebuildDatabase_THEN_does_not_throw_and_allows_a_later_rebuild(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, RejectedExecutionException.class);
+        ShadowManager s = spy(shadowManager);
+        lenient().doReturn(true).when(s).inState(eq(State.RUNNING));
+        // e.g. the shared executor was shut down with the Nucleus: the first task is rejected, the second is accepted
+        doThrow(new RejectedExecutionException("executor shut down")).doNothing()
+                .when(mockExecutorService).execute(any(Runnable.class));
+
+        assertDoesNotThrow(s::rebuildDatabase);
+        // the single-flight flag was released, so a later corruption signal can schedule again
+        s.rebuildDatabase();
+
+        verify(mockExecutorService, times(2)).execute(any(Runnable.class));
+    }
+
+    @Test
+    void GIVEN_executor_fails_unexpectedly_WHEN_rebuildDatabase_THEN_flag_is_released() {
+        ShadowManager s = spy(shadowManager);
+        lenient().doReturn(true).when(s).inState(eq(State.RUNNING));
+        doThrow(new IllegalStateException("unexpected")).doNothing()
+                .when(mockExecutorService).execute(any(Runnable.class));
+
+        assertThrows(IllegalStateException.class, s::rebuildDatabase);
+        s.rebuildDatabase();
+
+        // self-heal is not disabled for the rest of this instance's life
+        verify(mockExecutorService, times(2)).execute(any(Runnable.class));
+    }
+
+    @Test
+    void GIVEN_corruption_again_soon_after_recovery_WHEN_rebuildDatabase_THEN_database_is_recreated() throws Exception {
+        ShadowManager s = spy(shadowManager);
+        lenient().doReturn(true).when(s).inState(eq(State.RUNNING));
+        s.setSyncConfiguration(ShadowSyncConfiguration.builder().syncConfigurations(new HashSet<>()).build());
+        runExecutorTaskSynchronously();
+
+        s.rebuildDatabase();
+        s.rebuildDatabase();
+
+        // the first failure verifies and keeps an intact file; a second one soon after recreates it
+        verify(mockDatabase, times(1)).recover();
+        verify(mockDatabase, times(1)).recreate();
+    }
+
+    // Run the task submitted to the executor on the calling thread so we can assert its side effects.
+    private void runExecutorTaskSynchronously() throws Exception {
+        doAnswer(inv -> {
+            ((Runnable) inv.getArgument(0)).run();
+            return null;
+        }).when(mockExecutorService).execute(any(Runnable.class));
+        // The real DAO runs the recovery action under its monitor; the mock just runs it.
+        doAnswer(inv -> {
+            ((ShadowManagerDAO.DatabaseRecovery) inv.getArgument(0)).run();
+            return null;
+        }).when(mockDao).recoverDatabase(any());
     }
 }
