@@ -111,6 +111,8 @@ class SyncTest extends NucleusLaunchUtils {
     public static final String MOCK_THING_NAME_2 = "Thing2";
     public static final String CLASSIC_SHADOW = "";
     public static final String RANDOM_SHADOW = "badShadowName";
+    // Covers a full periodic sync interval plus the time to apply the update locally.
+    private static final Duration CLOUD_UPDATE_SYNC_TIMEOUT = Duration.ofSeconds(30);
 
     private static final String cloudShadowContentV10 = "{ \"state\": { \"desired\": { \"SomeKey\": \"foo\" }, "
             + "\"reported\": { \"SomeKey\": \"bar\", \"OtherKey\": 1}, \"delta\": { \"SomeKey\": \"foo\" } }, "
@@ -1507,12 +1509,18 @@ class SyncTest extends NucleusLaunchUtils {
 
         // empty state update does not affect shadow state
         sendCloudUpdate(MOCK_THING_NAME_1, CLASSIC_SHADOW, "{\"version\":2,\"state\":{}}");
-        assertSyncInfo(2L, 1L);
+        assertThat("cloud version", () -> syncInfo.get().get().getCloudVersion(),
+                eventuallyEval(is(2L), CLOUD_UPDATE_SYNC_TIMEOUT));
+        assertThat("local version", syncInfo.get().get().getLocalVersion(), is(1L));
         assertLocalShadowEquals("{\"state\":{\"desired\":{\"SomeKey\":\"foo\"}}}");
 
-        // null state update clears the shadow
+        // null state update clears the shadow.
+        // Wait on the local version: applying the cloud update is what bumps it to 2. The cloud version is
+        // checked with >= because a follow-on CloudUpdateSyncRequest can move it past 3 within milliseconds.
         sendCloudUpdate(MOCK_THING_NAME_1, CLASSIC_SHADOW, "{\"version\":3,\"state\":null}");
-        assertSyncInfo(3L, 2L);
+        assertThat("local version", () -> syncInfo.get().get().getLocalVersion(),
+                eventuallyEval(is(2L), CLOUD_UPDATE_SYNC_TIMEOUT));
+        assertThat("cloud version", syncInfo.get().get().getCloudVersion(), greaterThanOrEqualTo(3L));
         assertLocalShadowEquals("{\"state\":{}}");
     }
 
